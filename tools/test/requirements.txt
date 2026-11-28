@@ -1,0 +1,2 @@
+# Python deps of tools/test (smoke (t) runs check_preadmit_v1_compat.py).
+jsonschema==4.25.1

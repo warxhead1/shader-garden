@@ -642,8 +642,15 @@ async function openCharacterEditor(page, errors) {
     await page.keyboard.up('Control');
     await page.keyboard.press('Backspace');
     const meta = await characterComponent(page);
-    await page.keyboard.type(meta.source.replace('SG_LEG_LEN = 0.5', 'SG_LEG_LEN = 0.66'), { delay: 2 });
-    await sleep(900);
+    // insertText dispatches a single Input.insertText event through CM6's real
+    // contenteditable handler without taking 40-600s to type 9 KB char-by-char
+    // or firing mid-edit partial compiles under host load.
+    await page.keyboard.insertText(meta.source.replace('SG_LEG_LEN = 0.5', 'SG_LEG_LEN = 0.66'));
+    await page.waitForFunction(
+      () => document.querySelector('.component-editor-status .pill')?.textContent === 'ok',
+      undefined,
+      { timeout: 10000 }
+    ).catch(() => {});
 
     const statusPill = await page.$eval('.component-editor-status .pill', (el) => el.textContent).catch(() => null);
     check('(l) a real CodeMirror edit debounce-recompiles and reports ok', statusPill === 'ok', 'pill=' + statusPill);

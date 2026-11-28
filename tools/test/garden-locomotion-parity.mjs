@@ -13,22 +13,15 @@
 //       technique garden-perf.mjs already uses, but reading back the WHOLE
 //       framebuffer (not 1x1) so a stray pixel elsewhere can't hide.
 //
-//       TOLERANCE, and why it isn't zero: sg_character_sdf and the camera
-//       selection both carry a literal-code fast path for exactly this
-//       state (see scene.glsl's own comments at each), which measurably
-//       fixed 2 of the original 3 failing samples. One single-pixel,
-//       1-LSB residual remains, and it was run to ground, not shrugged
-//       off: a targeted test proved it's caused by the SIX new uniforms
-//       merely EXISTING as `uniform float` (vs. being compile-time
-//       `const float` at the same idle values) — SwiftShader (this
-//       harness's WebGL2 backend) allocates registers slightly differently
-//       once they're live uniforms, regardless of their runtime value or
-//       how the consuming GLSL is shaped. That's a compiler-level effect,
-//       not a logic bug reachable from source structure, and it cannot be
-//       "fixed" without the uniforms not existing (defeats the feature).
-//       ALLOWED_DIFF_BYTES below is deliberately tiny (verified against the
-//       actual worst case seen, not a guessed-generous number) so a REAL
-//       regression (wrong math, not sub-ULP noise) still fails loudly.
+//       Two checks, because a GPU compiler cannot constant-fold a live
+//       uniform and so emits different float code for the same math:
+//       (1a) MATH, exact: the current scene with every post-6be2dd2 uniform
+//            bound as a `const` at its idle value renders BYTE-IDENTICAL to
+//            the baseline on any backend. Zero tolerance.
+//       (1b) PLUMBING: the same scene driven through real setUniforms()
+//            calls lands within codegen noise of (1a)'s render. A wrong or
+//            unset uniform moves hundreds to thousands of pixels; codegen
+//            moves a handful of silhouette pixels by more than 2 LSB.
 //   (2) GLSL/WGSL pixel parity at fixed (uCharPosX, uCharPosZ, uCharYaw,
 //       uCharGaitDist, uCharSpeed01) tuples, mid-stride (speed01 > 0) — the
 //       real-GPU harness DOES expose navigator.gpu now (see the migration
@@ -128,32 +121,46 @@ const IDLE_UNIFORMS = {
 const TIME_SAMPLES = [0.31, 1.72, 5.29]; // arbitrary, fixed — not on a bounce-phase seam
 
 /* ---------- (1) pixel-identical-at-rest vs the pre-wave-4 baseline ---------- */
+// Every uniform the baseline does not declare, rewritten as a `const` at its
+// idle value (an unset uniform reads 0, so 0 is the idle value of the rest).
+const baselineUniforms = new Set([...oldGlsl.matchAll(/uniform\s+float\s+(\w+)\s*;/g)].map((m) => m[1]));
+const glslFloat = (v) => (Number.isInteger(v) ? v.toFixed(1) : String(v));
+const idleConstGlsl = newGlsl.replace(/uniform\s+float\s+(\w+)\s*;/g, (decl, name) =>
+  (baselineUniforms.has(name) ? decl : `const float ${name} = ${glslFloat(IDLE_UNIFORMS[name] ?? 0)};`));
+
+function frameDiff(a, b) {
+  let bytes = 0, maxMag = 0, first = -1, loudPixels = 0;
+  for (let p = 0; p < a.length; p += 4) {
+    let px = 0;
+    for (let k = 0; k < 4; k++) {
+      const mag = Math.abs(a[p + k] - b[p + k]);
+      if (mag > 0) { bytes++; maxMag = Math.max(maxMag, mag); if (first < 0) first = p + k; }
+      px = Math.max(px, mag);
+    }
+    if (px > 2) loudPixels++;
+  }
+  return { bytes, maxMag, first, loudPixels, detail: `${bytes} bytes differ, max magnitude ${maxMag}, ${loudPixels} pixels off by more than 2 (first at index ${first}, old=${a[first]} new=${b[first]})` };
+}
 {
   const oldRes = await renderSamples(oldGlsl, IDLE_UNIFORMS, TIME_SAMPLES);
-  const newRes = await renderSamples(newGlsl, IDLE_UNIFORMS, TIME_SAMPLES);
+  const constRes = await renderSamples(idleConstGlsl, IDLE_UNIFORMS, TIME_SAMPLES);
+  const liveRes = await renderSamples(newGlsl, IDLE_UNIFORMS, TIME_SAMPLES);
   check('(1) baseline scene compiled + rendered', !oldRes.error, oldRes.error);
-  check('(1) current scene compiled + rendered', !newRes.error, newRes.error);
-  if (!oldRes.error && !newRes.error) {
-    check('(1) matching framebuffer dimensions', oldRes.w === newRes.w && oldRes.h === newRes.h,
-      `old=${oldRes.w}x${oldRes.h} new=${newRes.w}x${newRes.h}`);
-    // See this file's header for exactly why this isn't 0: SwiftShader
-    // allocates registers slightly differently once the 6 new names are
-    // live `uniform`s at all, independent of their value or the consuming
-    // GLSL's shape. ALLOWED_DIFF_BYTES/ALLOWED_DIFF_MAGNITUDE are the
-    // worst case actually observed (2 bytes, magnitude 1) — a real
-    // regression (wrong math) blows well past either bound.
-    const ALLOWED_DIFF_BYTES = 4;
-    const ALLOWED_DIFF_MAGNITUDE = 1;
+  check('(1a) current scene with idle uniforms as consts compiled + rendered', !constRes.error, constRes.error);
+  check('(1b) current scene with live uniforms compiled + rendered', !liveRes.error, liveRes.error);
+  if (!oldRes.error && !constRes.error && !liveRes.error) {
+    check('(1) matching framebuffer dimensions',
+      oldRes.w === constRes.w && oldRes.h === constRes.h && oldRes.w === liveRes.w && oldRes.h === liveRes.h,
+      `old=${oldRes.w}x${oldRes.h} const=${constRes.w}x${constRes.h} live=${liveRes.w}x${liveRes.h}`);
+    // Codegen noise on the RTX 3070 Ti is 5-8 such pixels per frame; the
+    // smallest real perturbation measured (uCharSpeed01=0.05) is 38.
+    const MAX_LOUD_PIXELS = 20;
     for (let i = 0; i < TIME_SAMPLES.length; i++) {
-      const a = oldRes.frames[i], b = newRes.frames[i];
-      let diffCount = 0, maxMag = 0, firstDiff = -1;
-      for (let p = 0; p < a.length; p++) {
-        const mag = Math.abs(a[p] - b[p]);
-        if (mag > 0) { diffCount++; maxMag = Math.max(maxMag, mag); if (firstDiff < 0) firstDiff = p; }
-      }
-      check(`(1) iTime=${TIME_SAMPLES[i]}: idle render is within the documented sub-ULP tolerance of ${BASELINE_SHA}`,
-        diffCount <= ALLOWED_DIFF_BYTES && maxMag <= ALLOWED_DIFF_MAGNITUDE,
-        `${diffCount} bytes differ, max magnitude ${maxMag} (first at index ${firstDiff}, old=${a[firstDiff]} new=${b[firstDiff]})`);
+      const math = frameDiff(oldRes.frames[i], constRes.frames[i]);
+      check(`(1a) iTime=${TIME_SAMPLES[i]}: idle math is byte-identical to ${BASELINE_SHA}`, math.bytes === 0, math.detail);
+      const plumbing = frameDiff(constRes.frames[i], liveRes.frames[i]);
+      check(`(1b) iTime=${TIME_SAMPLES[i]}: live idle uniforms render within codegen noise of the const render`,
+        plumbing.loudPixels <= MAX_LOUD_PIXELS, plumbing.detail);
     }
   }
 }

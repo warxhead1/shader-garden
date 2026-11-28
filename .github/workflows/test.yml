@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tier:
-        description: 'deploy = only what a GPU-less runner can actually finish; fast = adds the SwiftShader-bound visual suites; full = everything'
+        description: 'deploy = the suites that gate publication; fast = adds garden movement/camera and the two-page MP suites; full = everything'
         type: choice
         options: [deploy, fast, full]
         default: full
@@ -38,137 +38,43 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    # The battery used to be ONE job running ~26 suites end to end, so the wall
-    # clock was their SUM: 27m49s on the deploy tier (run 33146601758), of which
-    # `upload` + `deploy` were 17 seconds. Publishing a static site took half an
-    # hour because the gate in front of it was summed rather than spread.
-    #
-    # Sharding makes the wall clock the LONGEST shard instead of the total.
-    # Groups are by cost, not by theme — `smoke` (10m12s) and `comp1` (5m40s)
-    # are the two poles and each gets a shard largely to itself; the cheap
-    # protocol suites ride together because ten of them do not add up to one
-    # smoke. Rebalance by MEASURING (the job API reports per-step timings),
-    # never by how tidy the grouping reads.
-    #
-    # fail-fast: false because these shards are independent evidence. Killing
-    # the other five because one failed throws away exactly the report the
-    # verdict step exists to produce — the whole reason suites are
-    # continue-on-error with a verdict at the end rather than fail-fast.
-    #
-    # This also rescues the nightly `full` tier, which had failed four nights
-    # running (2h50m/2h18m/2h57m/2h09m) by hitting its cap rather than by
-    # finding anything: `garden` alone is >40 min under SwiftShader and now
-    # runs alongside the rest instead of in front of it.
+    # Self-hosted only (cacheman, RTX 3070 Ti). This repo is PUBLIC, so code
+    # from a fork must never run on that host: a pull_request job runs only
+    # when the head branch lives in this repo. Fork PRs also need manual
+    # approval at the repo level (fork-pr-contributor-approval =
+    # all_external_contributors). push/schedule/workflow_dispatch/
+    # workflow_call only ever run code that is already on a branch of this
+    # repo.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, shader-garden, gpu]
+    # Shards are groups by cost, not by theme. fail-fast: false because the
+    # shards are independent evidence and the verdict step reports all of
+    # them. There is ONE runner, so the shards run one after another and
+    # never share the box with each other: derivePort() is pid-derived and
+    # concurrent real-GPU suites starve each other's admission-gate worker
+    # (see scripts/gpu-gate.sh).
     strategy:
       fail-fast: false
       matrix:
         shard: [smoke-a, smoke-b, comp-heavy, comp-light, organ, garden, mp]
-    # Without this the job inherits GitHub's 360-minute default, so a suite
-    # that genuinely hangs burns six hours of runner time before anything
-    # intervenes. Observed real cost on this runner: the whole battery is
-    # dominated by SwiftShader software-rasterizing a full-screen raymarch
-    # (`garden` alone measured >40 min), so this is set well above the honest
-    # worst case rather than tight — it is a runaway backstop, not a budget.
-    # 45 for the deploy tier, 150 for fast, 330 for the nightly full tier
-    # (which adds `garden` alone at >40 min under SwiftShader). This is now
-    # only a RUNAWAY BACKSTOP: the real budget is the per-step
-    # `timeout-minutes` on every suite below.
-    #
-    # It has to be, because a job-level cap is the one budget that cannot
-    # produce a report. CI run 32654025156 — the first run with the verdict
-    # step, so the first that did not stop at the first broken suite — spent
-    # 55 minutes inside mp-two-browsers alone (one waitForFunction sat for
-    # 724423ms) and hit 150 minutes during mp-solo-parity. The job was
-    # CANCELLED, so the verdict never ran, `failure()` was false, the artifact
-    # upload was skipped, and 2.5 hours of runner time produced nothing that
-    # could be read. Per-step caps turn that into "one suite reports FAIL"
-    # instead of "the run reports nothing".
+    # A runaway backstop only. The real budget is the per-step
+    # `timeout-minutes` on every suite below, because a job-level cap is the
+    # one budget that cannot produce a report.
     timeout-minutes: ${{ (inputs.tier || (github.event_name == 'pull_request' && 'fast' || 'full')) == 'deploy' && 45 || ((inputs.tier || (github.event_name == 'pull_request' && 'fast' || 'full')) == 'fast' && 150 || 330) }}
     env:
-      # GitHub's runners have no GPU. Every suite that calls assertRealGpu()/
-      # assertRealWebgl2() would refuse the SwiftShader adapter it finds here,
-      # so CI accepts software deliberately and the suites run for their DOM,
-      # protocol and logic assertions — which are the ones a GPU-less runner
-      # can actually verify.
-      #
-      # This is exactly why scripts/gpu-gate.sh exists as a local, BLOCKING
-      # pre-push hook: the "these pixels came off real hardware" claim is
-      # unprovable here by construction, so it is enforced there instead.
-      # Nothing in CI should ever be read as evidence of real-GPU behaviour.
-      # A GitHub runner has no GPU, so every full-screen raymarch suite is
-      # software-rasterized by SwiftShader. Measured on this runner: `garden`
-      # alone exceeded 40 minutes against 283s on a real GPU. Those suites
-      # still matter, but paying for them on every PR push makes the gate
-      # unusable, so the PR tier skips them and the nightly `schedule` above
-      # runs the whole battery. deploy.yml passes `fast` too: everything on
-      # main already cleared all 20 suites on a real GPU via the blocking
-      # pre-push gate, which SwiftShader cannot match, and a full run there
-      # took over three hours — long enough to fail on timeout and ship
-      # nothing.
-      # THREE tiers, because the runner has no GPU and that is not a budget
-      # problem, it is a physics problem.
-      #
-      #   deploy — what a GPU-less runner can actually FINISH. Pure-node
-      #            protocol/relay suites, the DOM/composition/loader suites,
-      #            and smoke. Measured on this runner: ~20 minutes.
-      #   fast   — adds the suites SwiftShader can technically run but only
-      #            very slowly (garden movement/camera, the two-page MP
-      #            suites). PRs get this; nobody is blocked on a PR.
-      #   full   — everything, including `garden` at >40 minutes. Nightly.
-      #
-      # The split is not a coverage cut, it is a routing decision. Every
-      # commit that reaches main has already passed ALL 20 suites on a real
-      # GPU in ~11 minutes via the blocking pre-push gate — strictly stronger
-      # evidence than SwiftShader can produce, since a software rasterizer
-      # cannot prove a pixel came off hardware at all. What the deploy tier
-      # drops is the suites where CI was measuring SwiftShader rather than
-      # the product, and MEASURING IT BADLY: run 32676190323 rendered the
-      # garden at `0 fps · 0.56x` with the auto-ladder already on its floor,
-      # so every rAF-driven assertion in those suites was waiting on frames
-      # that were never going to arrive. garden-movement and garden-camera
-      # each burned their full 10-minute step cap doing it.
-      #
-      # Those suites still run — on PRs, and nightly against main. They just
-      # no longer stand between a green commit and a published site. The
-      # deploy had not shipped since 2026-07-05 because they did.
+      #   deploy — the suites deploy.yml gates publication on.
+      #   fast   — adds garden movement/camera and the two-page MP suites. PRs.
+      #   full   — everything. Nightly.
       TIER: ${{ inputs.tier || (github.event_name == 'pull_request' && 'fast' || 'full') }}
-      SG_ALLOW_SOFTWARE: '1'
-      # A GitHub runner is 2 cores with no GPU, and it is roughly an order of
-      # magnitude slower than the workstation every timeout in this harness was
-      # tuned on. Measured on this runner: the #/garden route took 44s against
-      # ~4s locally, and the editor mount took 18269ms against a budget of 8000.
+      # The runner has a real GPU, so SG_ALLOW_SOFTWARE stays UNSET and every
+      # assertRealGpu()/assertRealWebgl2() is a real assertion here.
       #
-      # These raise WAIT BUDGETS only. No assertion is weakened: a mount that
-      # never happens still fails, an element that never becomes actionable
-      # still fails, a hero loop that does not resume still fails. They exist so
-      # that "this machine is slow" stops being reported as "this product is
-      # broken". Deliberately set HERE and not as the library default, so a
-      # developer box keeps the tight budgets that surface real regressions.
-      # ONE knob, not one per symptom. It scales sleep(), setDefaultTimeout, and
-      # every explicit `timeout:` passed to goto/waitForSelector/waitForFunction
-      # — which is what reaches the 101 hard-coded budgets and 214 fixed sleeps
-      # spread across 20 suite files. Chasing those individually costs one CI
-      # round-trip per discovery; three were spent that way before this landed.
-      #
-      # 6, not the measured ~10: enough headroom for the numbers actually
-      # observed (18269ms and 19998ms editor mounts against 8000ms; 44s vs ~4s
-      # for #/garden) without multiplying every genuine hang by ten before the
-      # job times out.
-      SG_TIME_SCALE: '6'
-      # 1440x900 is 1.3M pixels and this runner has no GPU, so SwiftShader
-      # raymarches every one of them on the CPU — a cost linear in pixel count
-      # and the single largest term in why CI is ~7x slower than a real GPU.
-      # 960x600 is the same 1.6 aspect ratio (so scene framing, which is
-      # aspect-driven, is unchanged) at 2.25x fewer pixels.
-      #
-      # No assertion depends on the window being 1440 wide. The one size-
-      # sensitive check, smoke's `(k) setRenderScale(0.5)`, compares
-      # canvas.width against its OWN CSS size; the gallery scroll walk derives
-      # its stops from window.innerHeight. Verified by running the deploy-tier
-      # suites at this size on a real GPU before it landed — which is also how
-      # smoke's probe coordinates turned out to be hard-coded 1440x900 pixels
-      # (y=830 is off the bottom of a 600px page); they are fractions now.
+      # Xvfb, never a borrowed Wayland socket. The runner's user manager
+      # carries WAYLAND_DISPLAY, so resolveDisplay() would otherwise pick a
+      # "spare" compositor, and on this host those are the VNC and streaming
+      # sway sessions. Headed chromium on Xvfb still gets the real Vulkan
+      # adapter (webgpu-live: backend badge WebGPU, subgroups/shader-f16).
+      SG_FORCE_XVFB: '1'
     defaults:
       run:
         # Explicit `shell: bash` runs steps with `-o pipefail` (the implicit
@@ -205,43 +111,24 @@ jobs:
         working-directory: tools/test
         run: npm ci --no-fund --no-audit
 
-      - name: Cache the Playwright chromium download
-        # Sharding pays this install once PER SHARD, all at the same time, so
-        # it sits on the critical path of every one of them rather than being
-        # amortised across a single long job. Keyed on the lockfile because
-        # that is what pins playwright-core, and a chromium build is only
-        # valid for the playwright that asked for it.
-        # restore-keys is deliberately absent: a stale chromium that does not
-        # match the pinned playwright fails at launch, which is a far worse
-        # trade than re-downloading it.
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/ms-playwright
-          key: ms-playwright-${{ runner.os }}-${{ hashFiles('tools/test/package-lock.json') }}
-
-      - name: Install browser and virtual display
-        # The harness is Playwright-backed now: browser.mjs's chromePath()
-        # returns chromium.executablePath(), so the browser has to come from
-        # playwright-core's own installer, not @puppeteer/browsers.
-        #
-        # xvfb is required for EVERY suite, not just webgpu-live: launch()
-        # always runs HEADED (headless chromium reports a SwiftShader adapter
-        # and cannot prove anything about real rendering), and resolveDisplay()
-        # falls back to Xvfb when there is no Wayland socket to borrow — which
-        # is the case on a runner.
-        #
-        # working-directory matters here and its absence is what broke CI for a
-        # day: `npx --no-install` resolves the binary from the node_modules of
-        # the CURRENT directory. Run from the repo root there is no such tree,
-        # so npx tried to FETCH playwright-core, and --no-install (correctly)
-        # cancelled instead — "missing packages and no YES option". The install
-        # step right above had already succeeded; only the cwd was wrong. This
-        # cannot reproduce locally, where tools/test/node_modules always exists.
+      - name: Install browser
+        # No --with-deps and no apt: the host already has the system libraries
+        # and xvfb-run, and the runner has no sudo. The install is a no-op
+        # when the pinned chromium build is already in the cache.
         working-directory: tools/test
         run: |
-          npx --no-install playwright-core install --with-deps chromium
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb
+          npx --no-install playwright-core install chromium
+          command -v xvfb-run
+
+      - name: Scale wait budgets to host load
+        # Same rule as scripts/gpu-gate.sh: the host is shared with other
+        # repos' runners, so wait ceilings scale by load/cores (1 to 6).
+        # Ceilings cost nothing unless hit. No assertion changes.
+        run: |
+          l=$(cut -d' ' -f1 /proc/loadavg); c=$(nproc)
+          s=$(awk -v l="$l" -v c="$c" 'BEGIN{r=int(l/c+0.999); if(r<1)r=1; if(r>6)r=6; print r}')
+          echo "load $l on $c cores -> SG_TIME_SCALE=$s"
+          echo "SG_TIME_SCALE=$s" >> "$GITHUB_ENV"
 
       - name: Prepare output/log directory
         run: mkdir -p tools/test/out/logs
@@ -266,12 +153,7 @@ jobs:
       # exactly the same reasons.
       #
       # It exists because a fail-fast battery reports ONE broken suite per
-      # 30-minute round trip, and this repo has a class of failure that only
-      # exists on a GPU-less runner. Finding four of them cost most of a day
-      # and four separate pushes; running them all and reporting a table costs
-      # one. The two suites that were already `continue-on-error` for their own
-      # reasons (mp-clock, webgpu-live/-fallback) stay ADVISORY — the verdict
-      # skips their logs by name, so they still cannot fail the job.
+      # round trip; running them all and reporting a table costs one.
       - name: mp-netclient
         continue-on-error: true
         timeout-minutes: 10
@@ -327,25 +209,9 @@ jobs:
         run: node commons-lobby.mjs 2>&1 | tee out/logs/commons-lobby.log
       - name: smoke
         continue-on-error: true
-        # 20, not 10. smoke is in the DEPLOY tier, so this cap is what gates
-        # publication. Run 33146601758 measured it at 10m12s against a 10m cap:
-        # the suite reached `all-PASS` and the step was killed at essentially
-        # the same instant. The verdict reads the LOG, so that run went green on
-        # a coin-flip — fifteen seconds slower and `all-PASS` never lands, the
-        # verdict fails a suite that passed every assertion, and a good deploy
-        # is blocked with no real defect behind it.
-        # It is not a hang: the same suite is 1m32s wall / exit 0 on a real GPU.
-        # It is SwiftShader paying ~7x, the same physics documented at the top
-        # of this file — so it needs a tier-appropriate budget, not a fix.
-        # Runner speed swings this a lot: run 33174160403 measured the SAME
-        # suite at 977s (16m17s) — 1.6x the 612s above — so a 10m cap was
-        # not marginal, it was already broken and only luck had hidden it.
-        # Since then this suite runs as two halves (SG_SMOKE_PART, see
-        # smoke.mjs) on two runners, so a leg is ~half of whichever of
-        # those two numbers the day's runner happens to hand us.
-        # The 20m cap stays: it costs nothing on a green run and it is the
-        # thing that stops a slow runner from silently truncating the log
-        # the verdict reads.
+        # smoke runs as two halves (SG_SMOKE_PART, see smoke.mjs). The 20m
+        # cap costs nothing on a green run and stops a loaded host from
+        # truncating the log the verdict reads.
         timeout-minutes: 20
         working-directory: tools/test
         if: startsWith(matrix.shard, 'smoke')
@@ -508,30 +374,21 @@ jobs:
         working-directory: tools/test
         run: node perf.mjs 2>&1 | tee out/logs/perf.log
 
-      # Multiplayer browser suites — BLOCKING, unlike the two webgpu-* steps
-      # below. The contract is backend-agnostic after docs/multiplayer-spec.md
-      # §0.5 C1 was superseded; what still binds them here is that they
-      # exercise whatever backend a fresh room mount lands on
-      # (runtime-host.js prefer:'auto' → WebGPU by default, WebGL2 otherwise),
-      # and SwiftShader on this runner class covers both — so there is no GPU
-      # excuse for these to be advisory.
+      # Multiplayer browser suites. They exercise whatever backend a fresh
+      # room mount lands on (runtime-host.js prefer:'auto' → WebGPU by
+      # default, WebGL2 otherwise).
       # Each starts its own relay in-process on a pid-derived port and dials
       # it with ?relay=ws://... — site/assets/relay.json stays {"url": null}.
-      - name: mp-clock (timing quality — non-blocking, see comment)
+      - name: mp-clock
         id: mp_clock
         if: matrix.shard == 'mp' && (env.TIER != 'deploy')
         continue-on-error: true
         timeout-minutes: 10
         working-directory: tools/test
-        # Advisory HERE only, and blocking in scripts/gpu-gate.sh. Check (a)
-        # asserts two converged clocks stay within 120ms of each other, which
-        # is a real-time quality property: it measures how evenly the machine
-        # can schedule two live pages, not whether the sync logic is correct.
-        # MEASURED on a software adapter (what a GPU-less runner gets): worst
-        # diff 143.4ms, over the bound. On real hardware the same suite is
-        # all-PASS. The threshold is deliberately NOT loosened to make CI
-        # green — that would retire the assertion everywhere to satisfy the
-        # one environment least able to judge it.
+        # Check (a) asserts two converged clocks stay within 120ms of each
+        # other. It was advisory while CI had only a software adapter (worst
+        # diff 143.4ms there). On this real-GPU runner it blocks, exactly as
+        # it does in scripts/gpu-gate.sh.
         run: node mp-clock.mjs 2>&1 | tee out/logs/mp-clock.log
       - name: mp-two-browsers
         if: matrix.shard == 'mp' && (env.TIER != 'deploy')
@@ -542,9 +399,7 @@ jobs:
       # Weekend P2P acceptance: two real browser pages dialing
       # ?transport=p2p, real RTCPeerConnection, real data channels,
       # signaling-stream purity, host-loss fail-closed. Same
-      # tier-gate as mp-two-browsers (a SwiftShader runner still
-      # exercises the WebRTC stack — only the canvas readback is
-      # GPU-bound).
+      # tier-gate as mp-two-browsers.
       - name: mp-p2p-two-browsers
         if: matrix.shard == 'mp' && (env.TIER != 'deploy')
         continue-on-error: true
@@ -554,9 +409,8 @@ jobs:
       # §5.2 / §6.2 / §7.4 acceptance for the dual-workspace editor and the
       # phase uniform truth. Sits right next to mp-two-browsers because both
       # drive two pages of one room — same relay-port offset pattern, same
-      # armUniformSpy/armSocketSpy idioms. Backend-agnostic on the same
-      # grounds as mp-two-browsers (SwiftShader on this runner covers both
-      # backends).
+      # armUniformSpy/armSocketSpy idioms. Backend-agnostic, like
+      # mp-two-browsers.
       - name: mp-dual-workspace
         if: matrix.shard == 'mp' && (env.TIER != 'deploy')
         continue-on-error: true
@@ -578,39 +432,24 @@ jobs:
         working-directory: tools/test
         run: node mp-solo-parity.mjs 2>&1 | tee out/logs/mp-solo-parity.log
 
-      - name: webgpu-live (real WebGPU execution — non-blocking, see comment)
+      - name: webgpu-live (real WebGPU execution)
         id: webgpu_live
         if: matrix.shard == 'organ' && (env.TIER != 'deploy')
         continue-on-error: true
         timeout-minutes: 10
-        # NOT part of the required gate. webgpu-live.mjs proves real WebGPU
-        # execution (the badge actually reading "WebGPU") by re-execing
-        # itself under Xvfb and launching chromium HEADED against a virtual
-        # display with the real Vulkan ANGLE backend (see the script's
-        # header, point 3) — chromium's own `--headless=new` kills the
-        # GPUDevice ~1s into use, so headless-in-name can't prove this.
-        # GitHub's ubuntu-latest runners have no GPU, so `--use-angle=vulkan`
-        # has nothing to bind to. The obvious fallback, forcing the software
-        # backend (SG_ANGLE=swiftshader), was tested empirically here and
-        # does NOT work either — requestAdapter() resolves to null in real
-        # page content under Xvfb+headed+swiftshader regardless of flags
-        # tried (see the script's header, point 4). So this step runs for
-        # its own log/screenshot value but cannot pass on this runner class;
-        # it stays a real assertion (not disabled) for whenever a self-hosted
-        # GPU runner picks this up.
+        # Proves real WebGPU execution (the badge reads "WebGPU") with headed
+        # chromium on Xvfb and the Vulkan ANGLE backend. It could not pass on a
+        # GPU-less runner, so it was advisory. It blocks now.
         working-directory: tools/test
         run: node webgpu-live.mjs 2>&1 | tee out/logs/webgpu-live.log
 
-      - name: webgpu-fallback (broken-WGSL → WebGL2 regression — non-blocking, same GPU constraint)
+      - name: webgpu-fallback (broken-WGSL → WebGL2 regression)
         id: webgpu_fallback
         if: matrix.shard == 'organ' && (env.TIER != 'deploy')
         continue-on-error: true
         timeout-minutes: 10
-        # Same runner-class limitation as webgpu-live above: the canvas
-        # context-type-lock regression only reproduces where navigator.gpu
-        # exists and a real adapter answers, which GitHub's GPU-less runners
-        # can't provide. Runs for its log value; a self-hosted GPU runner
-        # makes both of these real gates.
+        # The canvas context-type-lock regression reproduces only where a real
+        # WebGPU adapter answers. It blocks now that the runner has one.
         working-directory: tools/test
         run: node webgpu-fallback.mjs 2>&1 | tee out/logs/webgpu-fallback.log
 
@@ -628,7 +467,7 @@ jobs:
         if: always()
         working-directory: tools/test
         run: |
-          ADVISORY="mp-clock webgpu-live webgpu-fallback"
+          ADVISORY=""
           fail=0
           echo "suite                          result"
           echo "------------------------------ ------"

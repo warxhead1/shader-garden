@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
 # Shader Garden — the real-GPU gate.
 #
-# WHY THIS EXISTS LOCALLY AND NOT IN CI: every suite listed here calls
-# assertRealGpu()/assertRealWebgl2(), which exist to refuse a software
-# adapter. GitHub's runners have no GPU, so CI can only run these with
-# SG_ALLOW_SOFTWARE=1 — which is precisely the assertion being switched off.
-# CI therefore keeps them as advisory steps and this gate is where they
-# actually block. It is the only place the "the badge really said WebGPU and
-# the pixels really came off an NVIDIA card" claim is ever proven.
+# Every suite listed here calls assertRealGpu()/assertRealWebgl2(), which
+# refuse a software adapter. CI runs them on the self-hosted GPU runner after
+# a push; this pre-push gate runs them before one.
 #
 # Runs SEQUENTIALLY on purpose. Concurrent real-GPU suites starve each
 # other's admission-gate sacrificial worker: measured on this box, the same

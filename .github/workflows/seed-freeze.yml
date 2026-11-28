@@ -19,7 +19,10 @@ concurrency:
 
 jobs:
   seed-freeze:
-    runs-on: ubuntu-latest
+    # Self-hosted runner on a public repo: never run a fork's code on it.
+    # Same-repo PRs only; fork PRs also need manual approval at repo level.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, shader-garden]
     steps:
       - name: Checkout (full history for a base-ref diff)
         uses: actions/checkout@v7

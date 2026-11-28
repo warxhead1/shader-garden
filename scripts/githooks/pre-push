@@ -2,10 +2,8 @@
 # Blocking real-GPU gate on push. Enable with:
 #     git config core.hooksPath scripts/githooks
 #
-# CI cannot prove anything this gate proves — GitHub's runners have no GPU, so
-# every real-GPU suite runs there with SG_ALLOW_SOFTWARE=1, which switches off
-# the exact assertion that matters. This is the only enforcement point for
-# "the pixels really came off the GPU". See scripts/gpu-gate.sh.
+# CI runs on the self-hosted GPU runner too, but only after the push. This
+# gate stops a red bar before it reaches the remote. See scripts/gpu-gate.sh.
 #
 # Escape hatch, for a docs-only or clearly non-rendering push:
 #     SG_SKIP_GPU_GATE=1 git push ...

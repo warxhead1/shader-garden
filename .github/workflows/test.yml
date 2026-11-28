@@ -111,6 +111,15 @@ jobs:
         working-directory: tools/test
         run: npm ci --no-fund --no-audit
 
+      - name: Python harness dependencies
+        # A venv in the runner's tool cache, so the suites never depend on
+        # whichever python3 the host's PATH resolves first.
+        run: |
+          venv="$RUNNER_TOOL_CACHE/shader-garden-py"
+          [ -x "$venv/bin/python3" ] || python3 -m venv "$venv"
+          "$venv/bin/python3" -m pip install --quiet --disable-pip-version-check -r tools/test/requirements.txt
+          echo "$venv/bin" >> "$GITHUB_PATH"
+
       - name: Install browser
         # No --with-deps and no apt: the host already has the system libraries
         # and xvfb-run, and the runner has no sudo. The install is a no-op
